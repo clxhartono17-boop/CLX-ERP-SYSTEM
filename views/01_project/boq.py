@@ -606,6 +606,7 @@ def get_new_template_sheet_name(
         "DC20",
         "DC30",
         "DC60",
+        "DC120",
         "6S1P",
         "12S1P",
         "12S3P",
