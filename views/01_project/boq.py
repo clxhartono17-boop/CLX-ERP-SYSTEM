@@ -3476,7 +3476,7 @@ def render_boq_ms_create():
 
     charging_type = st.selectbox(
         "Charging Type",
-        ["6S1P", "12S1P", "12S3P", "DC20", "DC30", "DC60"],
+        ["6S1P", "12S1P", "12S3P", "DC20", "DC30", "DC60", "DC120"],
         key=f"ms_create_charger{key_suffix}",
     )
     region = st.selectbox(
