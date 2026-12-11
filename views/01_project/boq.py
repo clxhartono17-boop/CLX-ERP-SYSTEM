@@ -789,8 +789,6 @@ def serialize_boq_items_json(df_boq):
 
     payload = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
 
-    # Jika melebihi batas karakter sel Google Sheets (50.000 karakter), simpan
-    # versi lebih ringkas tanpa teks item panjang.
     if len(payload) > 48000:
         compact = [
             {"r": rec["r"], "n": rec["n"], "q": rec["q"]}
@@ -826,7 +824,6 @@ def apply_saved_boq_items_json(df_boq, items_json_str):
         if col in df.columns:
             df[col] = df[col].astype(object)
 
-    # Index lookup berdasarkan (NO, Item) sebagai fallback jika indeks baris bergeser
     lookup_by_no_item = {}
     for idx, row in df.iterrows():
         key = (
@@ -848,14 +845,12 @@ def apply_saved_boq_items_json(df_boq, items_json_str):
 
         target_idx = None
 
-        # 1. Cocokkan posisi baris & NO (dan Item jika tersedia)
         if isinstance(row_pos, int) and 0 <= row_pos < len(df) and row_pos not in used_indices:
             cur_no = clean_text(df.loc[row_pos, "NO"]).upper()
             cur_item = clean_text(df.loc[row_pos, "Item"]).upper()
             if cur_no == no_saved and (not item_saved or cur_item == item_saved):
                 target_idx = row_pos
 
-        # 2. Fallback: cocokkan kombinasi (NO, Item) yang belum terpakai
         if target_idx is None and item_saved:
             candidates = lookup_by_no_item.get((no_saved, item_saved), [])
             for cand in candidates:
@@ -2906,6 +2901,104 @@ def _boq_ms_picker(material_df, selected_keys=None, key="boq_ms_picker"):
     return pd.DataFrame(selected)
 
 
+def _boq_ms_custom_editor(initial_records=None, key="boq_ms_custom_editor"):
+    """
+    Tabel interaktif untuk menambahkan / mengedit item custom (non-template)
+    pada BOQ MS. Mendukung tambah/hapus baris dinamis.
+    """
+    if initial_records:
+        rows = []
+        for r in initial_records:
+            qty = parse_qty_num(r.get("Qty", 1))
+            up = parse_price(r.get("Unit Price", 0))
+            rows.append(
+                {
+                    "Item Name": clean_text(r.get("Item Name", "")),
+                    "Satuan": clean_text(r.get("Satuan", "Lot")) or "Lot",
+                    "Unit Price": float(up),
+                    "Qty": float(qty if qty > 0 else 1.0),
+                    "Total DPP": float(qty * up),
+                }
+            )
+        base_df = pd.DataFrame(rows)
+    else:
+        base_df = pd.DataFrame(
+            columns=["Item Name", "Satuan", "Unit Price", "Qty", "Total DPP"]
+        )
+
+    base_df["Item Name"] = base_df["Item Name"].astype(str)
+    base_df["Satuan"] = base_df["Satuan"].astype(str)
+    base_df["Unit Price"] = pd.to_numeric(base_df["Unit Price"], errors="coerce").fillna(0.0)
+    base_df["Qty"] = pd.to_numeric(base_df["Qty"], errors="coerce").fillna(1.0)
+    base_df["Total DPP"] = base_df["Unit Price"] * base_df["Qty"]
+
+    edited = st.data_editor(
+        base_df,
+        key=key,
+        num_rows="dynamic",
+        use_container_width=True,
+        hide_index=True,
+        column_config={
+            "Item Name": st.column_config.TextColumn(
+                "Item Name (Custom)",
+                help="Ketik nama material atau jasa di luar template",
+                width="large",
+            ),
+            "Satuan": st.column_config.TextColumn(
+                "Satuan",
+                default="Lot",
+                width="small",
+            ),
+            "Unit Price": st.column_config.NumberColumn(
+                "Unit Price (Rp)",
+                min_value=0,
+                step=1000,
+                format="Rp %.0f",
+            ),
+            "Qty": st.column_config.NumberColumn(
+                "Qty",
+                min_value=0.0,
+                step=1.0,
+                default=1.0,
+                format="%.2f",
+            ),
+            "Total DPP": st.column_config.NumberColumn(
+                "Total DPP",
+                format="Rp %.0f",
+                disabled=True,
+            ),
+        },
+        disabled=["Total DPP"],
+    )
+
+    valid_items = []
+    if edited is not None and not edited.empty:
+        for _, r in edited.iterrows():
+            item_name = clean_text(r.get("Item Name", ""))
+            if not item_name:
+                continue
+
+            satuan = clean_text(r.get("Satuan", "")) or "Lot"
+            qty = parse_qty_num(r.get("Qty", 0))
+            up = parse_price(r.get("Unit Price", 0))
+            dpp = calculate_detail_total(qty, up)
+
+            valid_items.append(
+                {
+                    "Source Row": -1,
+                    "NO": "CUSTOM",
+                    "Item Name": item_name,
+                    "Satuan": satuan,
+                    "Merk": "Custom",
+                    "Unit Price": up,
+                    "Qty": qty,
+                    "Total DPP": dpp,
+                }
+            )
+
+    return pd.DataFrame(valid_items)
+
+
 def _get_pdf_asset_path(filename):
     for base_dir in _candidate_asset_dirs():
         candidate = os.path.join(base_dir, filename)
@@ -3448,14 +3541,17 @@ def _records_to_pdf_items(records):
 
 
 # ==============================================================================
-# BOQ MS UI (CREATE & EDIT)
+# BOQ MS UI (CREATE & EDIT — TEMPLATE + CUSTOM ITEM)
 # ==============================================================================
 def render_boq_ms_create():
     reset_no = int(st.session_state.get("boq_ms_create_reset_no", 0))
     key_suffix = f"_{reset_no}"
 
     st.subheader("➕ Create BOQ MS / Replacement Material")
-    st.info("Pilih template, charging type, lalu pilih material replacement. Qty hanya berlaku untuk material yang dipilih.")
+    st.info(
+        "Pilih material dari template BOQ dan/atau tambahkan **Custom Item** "
+        "untuk kebutuhan di luar template. Semua item otomatis masuk ke sheet `DB BOQ MS`."
+    )
 
     col_comp, col_tmpl = st.columns([1, 2])
     with col_comp:
@@ -3525,33 +3621,54 @@ def render_boq_ms_create():
         st.warning("Tidak ada material detail yang ditemukan pada template/sheet tersebut.")
         return
 
-    st.markdown("#### Pilih Replacement Material")
-    selected_df = _boq_ms_picker(materials, key=f"boq_ms_create_picker{key_suffix}")
-    if selected_df.empty:
-        st.warning("Belum ada material yang dipilih.")
+    st.markdown("#### 1️⃣ Pilih Replacement Material (Dari Template)")
+    selected_template_df = _boq_ms_picker(materials, key=f"boq_ms_create_picker{key_suffix}")
+
+    st.markdown("#### 2️⃣ Tambah Custom Item (Di Luar Template BOQ)")
+    st.caption(
+        "Klik tombol **+ (Add row)** di bagian bawah tabel untuk menambahkan item baru, "
+        "isi Nama Item, Satuan, Unit Price, dan Qty."
+    )
+    custom_df = _boq_ms_custom_editor(key=f"boq_ms_create_custom{key_suffix}")
+
+    frames_to_concat = [df for df in [selected_template_df, custom_df] if not df.empty]
+    if not frames_to_concat:
+        st.warning("Belum ada material dari template maupun custom item yang diisi.")
         return
 
-    total_dpp = float(selected_df["Total DPP"].sum())
+    combined_df = pd.concat(frames_to_concat, ignore_index=True)
+
+    st.markdown("#### 📋 Ringkasan Item BOQ MS")
+    summary_view = combined_df[["Item Name", "Satuan", "Merk", "Unit Price", "Qty", "Total DPP"]].copy()
+    summary_view["Unit Price"] = summary_view["Unit Price"].apply(format_currency)
+    summary_view["Total DPP"] = summary_view["Total DPP"].apply(format_currency)
+    st.dataframe(summary_view, use_container_width=True, hide_index=True)
+
+    total_dpp = float(combined_df["Total DPP"].sum())
     vat = total_dpp * 0.11
     grand = total_dpp + vat
     today = datetime.datetime.now()
     period = _period_text(today)
 
     c1, c2, c3 = st.columns(3)
-    c1.metric("Item", len(selected_df))
+    c1.metric("Total Item", f"{len(combined_df)} ({len(selected_template_df)} Tmpl + {len(custom_df)} Custom)")
     c2.metric("DPP", format_currency(total_dpp))
     c3.metric("Grand Total", format_currency(grand))
     st.write(f"**Periode:** {period}")
 
+    effective_template_label = (
+        "CUSTOM" if selected_template_df.empty and not custom_df.empty else template_name
+    )
+
     preview_boq_no = generate_boq_ms_number(_next_boq_ms_sequence(), today, company=selected_company)
     pdf = generate_boq_ms_pdf(
-        selected_df.to_dict("records"),
+        combined_df.to_dict("records"),
         preview_boq_no,
         sn_machine,
         site_name,
         charging_type,
         period,
-        template_name,
+        effective_template_label,
         region,
         issue_note,
         [f.getvalue() for f in photos],
@@ -3570,11 +3687,11 @@ def render_boq_ms_create():
     if st.button("💾 Save BOQ MS", type="primary", key=f"ms_save{key_suffix}"):
         try:
             boq_no, period, seq, urls = _save_boq_ms(
-                selected_df.to_dict("records"),
+                combined_df.to_dict("records"),
                 sn_machine,
                 site_name,
                 charging_type,
-                template_name,
+                effective_template_label,
                 region,
                 issue_note,
                 photos,
@@ -3582,13 +3699,13 @@ def render_boq_ms_create():
                 company=selected_company,
             )
             pdf = generate_boq_ms_pdf(
-                selected_df.to_dict("records"),
+                combined_df.to_dict("records"),
                 boq_no,
                 sn_machine,
                 site_name,
                 charging_type,
                 period,
-                template_name,
+                effective_template_label,
                 region,
                 issue_note,
                 [f.getvalue() for f in photos],
@@ -3599,7 +3716,7 @@ def render_boq_ms_create():
             st.session_state["boq_ms_last_pdf"] = pdf
             st.session_state["boq_ms_last_no"] = boq_no
             st.session_state["boq_ms_create_reset_no"] = reset_no + 1
-            st.success(f"BOQ MS {boq_no} berhasil disimpan. Form Create BOQ MS dikosongkan kembali.")
+            st.success(f"BOQ MS {boq_no} berhasil disimpan ke DB BOQ MS ({len(combined_df)} item).")
             st.rerun()
         except Exception as e:
             st.error(f"Gagal menyimpan BOQ MS: {e}")
@@ -3620,7 +3737,12 @@ def render_boq_ms_edit():
     first = records[0]
 
     default_company = detect_company_from_boq_no(boq_no)
-    template_name = template_name_from_db_value(first.get("Template", "BOQ BARU"))
+    raw_tmpl_db = clean_text(first.get("Template", "BOQ BARU"))
+    template_name = (
+        "New Template BOQ Sept 2026"
+        if raw_tmpl_db.upper() == "CUSTOM"
+        else template_name_from_db_value(raw_tmpl_db)
+    )
     region = first.get("Region") or "JAVA"
     charger = normalize_charger_type(first["Charging Type"])
 
@@ -3644,7 +3766,7 @@ def render_boq_ms_edit():
     sn = st.text_input("SN Machine", first.get("SN Machine", ""), key="ms_edit_sn")
     site = st.text_input("Site Name", first.get("Site Name", ""), key="ms_edit_site")
 
-    charger_opts = ["6S1P", "12S1P", "12S3P", "DC20", "DC30", "DC60"]
+    charger_opts = ["6S1P", "12S1P", "12S3P", "DC20", "DC30", "DC60", "DC120"]
     charger = st.selectbox(
         "Charging Type",
         charger_opts,
@@ -3686,30 +3808,66 @@ def render_boq_ms_edit():
         return
 
     materials = _material_rows_for_ms(df_template)
-    existing_by_name = {}
+    template_item_names = set(materials["Item Name"].tolist())
+
+    existing_template_by_name = {}
+    existing_custom_records = []
+
     for r in records:
-        existing_by_name.setdefault(r["Item Name"], []).append(r)
+        iname = r["Item Name"]
+        if iname in template_item_names:
+            existing_template_by_name.setdefault(iname, []).append(r)
+        else:
+            qty = parse_qty_num(r.get("Qty", 1))
+            total_price = parse_price(r.get("Price", 0))
+            unit_price = (total_price / qty) if qty else total_price
+            existing_custom_records.append(
+                {
+                    "Item Name": iname,
+                    "Satuan": "Lot",
+                    "Unit Price": unit_price,
+                    "Qty": qty,
+                }
+            )
 
-    selected_keys = [int(m["Source Row"]) for _, m in materials.iterrows() if m["Item Name"] in existing_by_name]
-    selected_df = _boq_ms_picker(materials, selected_keys=selected_keys, key=f"boq_ms_edit_picker_{boq_no}")
+    st.markdown("#### 1️⃣ Material dari Template")
+    selected_keys = [
+        int(m["Source Row"])
+        for _, m in materials.iterrows()
+        if m["Item Name"] in existing_template_by_name
+    ]
+    selected_template_df = _boq_ms_picker(
+        materials,
+        selected_keys=selected_keys,
+        key=f"boq_ms_edit_picker_{boq_no}",
+    )
 
-    for i, r in selected_df.iterrows():
-        matches = existing_by_name.get(r["Item Name"], [])
+    for i, r in selected_template_df.iterrows():
+        matches = existing_template_by_name.get(r["Item Name"], [])
         if matches:
             q = matches[0].get("Qty", 0)
-            selected_df.at[i, "Qty"] = q
-            selected_df.at[i, "Total DPP"] = calculate_detail_total(q, r["Unit Price"])
+            selected_template_df.at[i, "Qty"] = q
+            selected_template_df.at[i, "Total DPP"] = calculate_detail_total(q, r["Unit Price"])
 
-    if selected_df.empty:
-        st.warning("Belum ada material yang dipilih.")
+    st.markdown("#### 2️⃣ Custom Item (Di Luar Template BOQ)")
+    custom_df = _boq_ms_custom_editor(
+        initial_records=existing_custom_records,
+        key=f"boq_ms_edit_custom_{boq_no}",
+    )
+
+    frames_to_concat = [df for df in [selected_template_df, custom_df] if not df.empty]
+    if not frames_to_concat:
+        st.warning("Belum ada material yang dipilih maupun item custom yang diisi.")
         return
 
-    total_dpp = float(selected_df["Total DPP"].sum())
+    combined_df = pd.concat(frames_to_concat, ignore_index=True)
+
+    total_dpp = float(combined_df["Total DPP"].sum())
     vat = total_dpp * 0.11
     grand = total_dpp + vat
 
     c1, c2, c3 = st.columns(3)
-    c1.metric("Item", len(selected_df))
+    c1.metric("Item", f"{len(combined_df)} ({len(selected_template_df)} Tmpl + {len(custom_df)} Custom)")
     c2.metric("DPP", format_currency(total_dpp))
     c3.metric("Grand Total", format_currency(grand))
 
@@ -3726,14 +3884,18 @@ def render_boq_ms_edit():
             if b:
                 photo_bytes.append(b)
 
+    effective_template_label = (
+        "CUSTOM" if selected_template_df.empty and not custom_df.empty else template_name
+    )
+
     pdf = generate_boq_ms_pdf(
-        selected_df.to_dict("records"),
+        combined_df.to_dict("records"),
         boq_no,
         sn,
         site,
         charger,
         period,
-        template_name,
+        effective_template_label,
         region,
         issue_note,
         photo_bytes,
@@ -3747,11 +3909,11 @@ def render_boq_ms_edit():
             try:
                 _update_boq_ms(
                     boq_no,
-                    selected_df.to_dict("records"),
+                    combined_df.to_dict("records"),
                     sn,
                     site,
                     charger,
-                    template_name,
+                    effective_template_label,
                     region,
                     issue_note,
                     new_photos,
@@ -4030,7 +4192,6 @@ def _render_boq_edit():
     if df is None or df.empty:
         return
 
-    # Pulihkan rincian Qty hasil edit sebelumnya jika tersimpan di DB BOQ (Items JSON)
     has_saved_snapshot = bool(clean_text(saved_items_json) and clean_text(saved_items_json) != "[]")
     if has_saved_snapshot:
         df = apply_saved_boq_items_json(df, saved_items_json)
